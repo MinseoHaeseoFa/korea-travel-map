@@ -1073,8 +1073,32 @@ async function syncPullFromSheet(showFeedback = true) {
     statusEl.textContent = '⏳ 구글 시트에서 최신 여행 기록을 불러오는 중...';
   }
   try {
-    const res = await fetch(`${GOOGLE_SCRIPT_URL}?action=korea&_t=${Date.now()}`, { cache: 'no-store' });
-    const json = await res.json();
+    // 🔒 시트 읽기도 주인장 PIN이 필요합니다. PIN은 주소창이 아니라 요청 본문으로만 보냅니다.
+    const read = await OwnerPin.readJSON(GOOGLE_SCRIPT_URL, {
+      scope: 'korea',
+      interactive: showFeedback,
+      message: '구글 시트에서 여행 기록을 불러오려면 주인장 PIN이 필요합니다.'
+    });
+    if (!read.ok) {
+      if (statusEl && showFeedback) {
+        statusEl.style.display = 'block';
+        if (read.needsPin) {
+          statusEl.style.color = '#b45309';
+          statusEl.textContent = '🔒 시트 읽기가 잠겨 있습니다. [구글 시트에서 불러오기]를 눌러 PIN을 입력해 주세요.';
+        } else if (read.locked) {
+          statusEl.style.color = '#b45309';
+          statusEl.textContent = '🔒 ' + OwnerPin.lockedText(read);
+        } else if (read.cancelled || read.unauthorized || read.notConfigured) {
+          statusEl.style.color = '#b45309';
+          statusEl.textContent = OwnerPin.reasonText(read, '불러오기');
+        } else {
+          statusEl.style.color = '#dc2626';
+          statusEl.textContent = '❌ 동기화 실패: ' + (read.error || '네트워크 상태를 확인해 주세요.');
+        }
+      }
+      return;
+    }
+    const json = read.json;
     if (json && json.korea) {
       const incoming = json.korea;
       const count = Object.keys(incoming).length;
@@ -1164,9 +1188,7 @@ async function syncPushToSheet() {
       if (statusEl) {
         statusEl.style.display = 'block';
         statusEl.style.color = '#b45309';
-        statusEl.textContent = result.unauthorized
-          ? '🔒 PIN 인증에 실패해 저장하지 않았습니다.'
-          : '🔒 주인장 PIN 입력이 취소되어 저장하지 않았습니다.';
+        statusEl.textContent = OwnerPin.reasonText(result, '저장');
       }
       return;
     }
@@ -1421,9 +1443,7 @@ async function handlePhotoFileSelected(file) {
       pin: pin
     }));
     if (result.cancelled) {
-      setPhotoStatus(result.unauthorized
-        ? '🔒 PIN 인증에 실패해 사진을 저장하지 않았습니다.'
-        : '🔒 주인장 PIN 입력이 취소되어 사진을 저장하지 않았습니다.', 'error');
+      setPhotoStatus(OwnerPin.reasonText(result, '사진을 저장'), 'error');
       return;
     }
     const json = result.json;
@@ -1462,14 +1482,14 @@ async function handlePhotoDelete() {
   setPhotoStatus('⏳ 대표 사진을 삭제하는 중...', '');
 
   let serverError = '';
-  let pinCancelled = false;
+  let pinFail = null;
   try {
     // 🔒 사진 삭제(시트 ImageUrl 비우기)는 쓰기이므로 주인장 PIN이 필요합니다.
     const result = await OwnerPin.post(GOOGLE_SCRIPT_URL, (pin) => ({
       action: 'deletePhoto', scope: PHOTO_SCOPE, key: String(code), pin: pin
     }));
     if (result.cancelled) {
-      pinCancelled = true;
+      pinFail = result;
     } else {
       const json = result.json;
       if (json && json.status === 'error' && json.message) {
@@ -1482,8 +1502,8 @@ async function handlePhotoDelete() {
     serverError = (err && err.message) ? err.message : '네트워크 오류로 구글 시트에 반영하지 못했습니다.';
   }
 
-  if (pinCancelled) {
-    setPhotoStatus('🔒 주인장 PIN 인증이 취소되어 사진을 삭제하지 않았습니다.', 'error');
+  if (pinFail) {
+    setPhotoStatus(OwnerPin.reasonText(pinFail, '사진을 삭제'), 'error');
     photoBusy = false;
     setPhotoButtonsDisabled(false);
     return;

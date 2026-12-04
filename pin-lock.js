@@ -16,6 +16,11 @@
  *          { cancelled: true,  json: null, unauthorized: <bool> }  ← 사용자가 취소
  *
  *  2026-11-24 · 쿠사리님 여행 지도·플래너 4종 공통 적용
+ *  2026-12-04 · v20261204a — 읽기 잠금(PIN POST 읽기 + 구버전 서버 자동 폴백)
+ *    · 읽기는 OwnerPin.readJSON(url, {scope, interactive}) 로 보냅니다.
+ *      → POST {action:'read', scope:'korea'|'world'|'mountain'|'all'|'load', pin}  (PIN 이 URL 에 남지 않음)
+ *    · 서버가 아직 v3(읽기 무인증)라면 예전 GET 으로 자동 폴백해 화면이 그대로 동작합니다.
+ *    · LOCKED(시도 제한) 응답은 남은 분을 안내하고, PIN 을 다시 묻지 않습니다.
  */
 (function (global) {
   'use strict';
@@ -194,6 +199,38 @@
     return false;
   }
 
+  /* ---------------------------------------------------- 잠금(시도 제한) 판별 */
+  function isLocked(json) {
+    if (!json || typeof json !== 'object') return false;
+    var code = String(json.code || json.error || '').toUpperCase();
+    return code === 'LOCKED' || code === 'RATE_LIMITED' || json.locked === true;
+  }
+
+  function pinNotConfigured(json) {
+    if (!json || typeof json !== 'object') return false;
+    return String(json.code || json.error || '').toUpperCase() === 'PIN_NOT_CONFIGURED';
+  }
+
+  /** 잠금 응답의 남은 시간을 사람 말로 */
+  function lockedText(result) {
+    var m = (result && Number(result.remainingMinutes)) || 0;
+    if (result && result.message) return String(result.message);
+    return m > 0
+      ? 'PIN을 여러 번 틀려 잠겼습니다. 약 ' + m + '분 후에 다시 시도해 주세요.'
+      : 'PIN을 여러 번 틀려 잠시 잠겼습니다. 잠시 후 다시 시도해 주세요.';
+  }
+
+  /** 취소·실패 사유를 한 줄 안내 문구로 (동사: '저장' · '삭제' · '불러오기') */
+  function reasonText(result, verb) {
+    var what = verb || '저장';
+    if (result && result.locked) return '🔒 ' + lockedText(result);
+    if (result && result.notConfigured) {
+      return '🔒 서버 PIN이 아직 설정되지 않았습니다. Apps Script 배포를 확인해 주세요.';
+    }
+    if (result && result.unauthorized) return '🔒 PIN 인증에 실패해 ' + what + '하지 않았습니다.';
+    return '🔒 주인장 PIN 입력이 취소되어 ' + what + '하지 않았습니다.';
+  }
+
   /* --------------------------------------------------------------- 쓰기 요청 */
   /**
    * @param {string} url           Apps Script 웹앱 URL
@@ -236,6 +273,12 @@
         var json = null;
         try { json = JSON.parse(text); } catch (e) { json = null; }
 
+        if (isLocked(json)) {
+          var mins = Number(json.remainingMinutes) || 0;
+          toast('🔒 ' + lockedText({ remainingMinutes: mins, message: json.message }));
+          return { cancelled: true, json: json, text: text, locked: true, remainingMinutes: mins, message: json.message || '' };
+        }
+
         if (!isUnauthorized(json)) return { cancelled: false, json: json, text: text };
 
         // 서버가 PIN 불일치로 거절 → 잘못된 PIN을 지우고 다시 묻는다
@@ -247,6 +290,113 @@
       toast('🔒 PIN 인증에 실패했습니다. 잠시 후 다시 시도해 주세요.');
       return { cancelled: true, json: null, text: '', unauthorized: true };
     })();
+  }
+
+  /* --------------------------------------------------------------- 읽기 요청 */
+  /**
+   * 시트 읽기 — PIN 을 본문에 실어 POST 로 보냅니다. (PIN 이 주소에 남지 않음)
+   *   POST {action:'read', scope:'korea'|'world'|'mountain'|'all'|'load', pin}
+   *
+   * @param {string} url  Apps Script 웹앱 URL
+   * @param {object} opts
+   *   · scope       'korea' | 'world' | 'mountain' | 'all' | 'load'   (기본 'all')
+   *   · interactive true 면 PIN 이 없을 때 모달을 띄우고, false 면 조용히 건너뜁니다.
+   *   · check       function(json) → true 이면 성공 (기본: scope 에 해당하는 데이터가 있는지)
+   *   · legacyCheck function(json) → true 이면 구버전 서버 GET 응답을 성공으로 인정
+   *   · message     PIN 모달에 띄울 안내문
+   * @return {ok:true, json} | {ok:false, needsPin|cancelled|locked|unauthorized|notConfigured|error, ...}
+   */
+  function readJSON(url, opts) {
+    opts = opts || {};
+    var scope = opts.scope || 'all';
+    var rejects = 0;
+
+    var defaultCheck = function (json) {
+      if (!json || typeof json !== 'object') return false;
+      if (scope === 'all') return !!(json.korea || json.world || json.mountain);
+      return Object.prototype.hasOwnProperty.call(json, scope);
+    };
+    var check = opts.check || defaultCheck;
+    var legacyCheck = opts.legacyCheck || check;
+
+    return (async function () {
+      while (rejects <= MAX_REJECTS) {
+        var pin = currentPin();
+
+        if (!pin) {
+          // PIN 이 없을 때: 서버가 아직 v3(읽기 무인증)면 예전 GET 으로 그대로 동작시킵니다.
+          var probe = await readLegacy(url, scope);
+          if (legacyCheck(probe)) return { ok: true, json: probe, legacy: true };
+          if (isLocked(probe)) {
+            var probeMins = Number(probe.remainingMinutes) || 0;
+            var probeMsg = probe.message || '';
+            toast('🔒 ' + lockedText({ remainingMinutes: probeMins, message: probeMsg }));
+            return { ok: false, locked: true, remainingMinutes: probeMins, message: probeMsg };
+          }
+          if (!opts.interactive) return { ok: false, needsPin: true };
+
+          var answer = await askPin({
+            message: rejects > 0
+              ? 'PIN이 올바르지 않습니다. 다시 입력해 주세요.'
+              : (opts.message || '구글 시트에서 기록을 불러오려면 주인장 PIN이 필요합니다.')
+          });
+          if (!answer) return { ok: false, cancelled: true, unauthorized: rejects > 0 };
+          pin = answer.pin;
+          memoryPin = pin;
+          if (answer.remember) writeStored(pin);
+          else clearStored();
+          renderStates();
+        }
+
+        var json = await postJSON(url, { action: 'read', scope: scope, pin: pin });
+
+        if (check(json)) return { ok: true, json: json };
+
+        if (isLocked(json)) {
+          var mins = Number(json.remainingMinutes) || 0;
+          var msg = json.message || '';
+          toast('🔒 ' + lockedText({ remainingMinutes: mins, message: msg }));
+          return { ok: false, locked: true, remainingMinutes: mins, message: msg };
+        }
+
+        if (pinNotConfigured(json)) {
+          return { ok: false, notConfigured: true, message: (json && json.message) || '' };
+        }
+
+        if (isUnauthorized(json)) {
+          clearStored();
+          memoryPin = '';
+          renderStates();
+          rejects++;
+          if (!opts.interactive) return { ok: false, unauthorized: true };
+          continue;
+        }
+
+        // 서버가 아직 v3(읽기 무인증)라서 POST 읽기를 모르는 경우 → 예전 GET 으로 폴백
+        var legacy = await readLegacy(url, scope);
+        if (legacyCheck(legacy)) return { ok: true, json: legacy, legacy: true };
+
+        return { ok: false, error: (json && (json.message || json.error)) || '알 수 없는 응답' };
+      }
+      return { ok: false, unauthorized: true };
+    })();
+  }
+
+  /** 본문만 보내는 POST (Content-Type 생략 → text/plain 로 나가 CORS 프리플라이트 없음) */
+  async function postJSON(url, payload) {
+    var res = await fetch(url, { method: 'POST', body: JSON.stringify(payload) });
+    var text = await res.text();
+    try { return JSON.parse(text); } catch (e) { return null; }
+  }
+
+  /** 구버전 서버(읽기 무인증) 호환 — 예전 방식 GET */
+  function readLegacy(url, scope) {
+    var sep = url.indexOf('?') >= 0 ? '&' : '?';
+    var target = url + sep + 'action=' + encodeURIComponent(scope) + '&_t=' + Date.now();
+    return fetch(target, { cache: 'no-store' })
+      .then(function (res) { return res.text(); })
+      .then(function (text) { try { return JSON.parse(text); } catch (e) { return null; } })
+      .catch(function () { return null; });
   }
 
   /* ------------------------------------------------------------ 잠금·초기화 UI */
@@ -305,8 +455,12 @@
 
   global.OwnerPin = {
     post: post,
+    readJSON: readJSON,
     askPin: askPin,
     isUnauthorized: isUnauthorized,
+    isLocked: isLocked,
+    lockedText: lockedText,
+    reasonText: reasonText,
     hasPin: hasPin,
     reset: resetPin,
     renderStates: renderStates,
